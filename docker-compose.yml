@@ -1,5 +1,3 @@
-version: "3"
-
 services:
   geoip-server:
     image: ghcr.io/user00265/geoip-server:latest
@@ -9,9 +7,11 @@ services:
       - PORT=7502
       - LOGLEVEL=warn
       # - UPDATE_INTERVAL=86400
+      # - DATABASE_DIR=/app/db
       # - MAXMIND_ACCOUNT_ID=your_account_id
       # - MAXMIND_LICENSE_KEY=your_license_key
     ports:
       - "7502:7502"
+    # Persist the databases across restarts so they are not re-downloaded.
     #volumes:
     #  - ./db:/app/db
