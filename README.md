@@ -13,7 +13,7 @@ GeoIP Server is a local distribution point for MaxMind GeoIP databases, designed
 - Graceful shutdown on SIGINT/SIGTERM
 - Docker image built on a hardened, non-root base
 - Healthcheck CLI and `/health` endpoint for container monitoring
-- GitHub Actions for CI, CodeQL, and Dependabot
+- GitHub Actions for CI and Renovate for dependency updates
 
 ## Environment Variables
 - `PORT`: HTTP server port (default: 7502)
