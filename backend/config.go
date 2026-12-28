@@ -1,108 +1,112 @@
+// Package backend holds the server's configuration.
 package backend
 
 import (
 	"fmt"
-	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 const (
-	// DefaultUpdateInterval is the default interval in seconds for checking/downloading databases.
+	// DefaultUpdateInterval is how often databases are refreshed, in seconds.
 	DefaultUpdateInterval = 86400 // 24 hours
-	// DefaultGeoIPv1URLs is a comma-separated list of default GeoIP v1 database URLs.
+	// DefaultDatabaseDir is where databases are stored when DATABASE_DIR is unset.
+	DefaultDatabaseDir = "db"
+	// DefaultGeoIPv1URLs lists the legacy databases downloaded by default.
 	DefaultGeoIPv1URLs = "https://mailfud.org/geoip-legacy/GeoIP.dat.gz,https://mailfud.org/geoip-legacy/GeoIPv6.dat.gz,https://mailfud.org/geoip-legacy/GeoIPCity.dat.gz,https://mailfud.org/geoip-legacy/GeoIPCityv6.dat.gz,https://mailfud.org/geoip-legacy/GeoIPASNum.dat.gz,https://mailfud.org/geoip-legacy/GeoIPASNumv6.dat.gz,https://mailfud.org/geoip-legacy/GeoIPISP.dat.gz,https://mailfud.org/geoip-legacy/GeoIPISPv6.dat.gz,https://mailfud.org/geoip-legacy/GeoIPOrg.dat.gz,https://mailfud.org/geoip-legacy/GeoIPOrgv6.dat.gz"
 )
 
 // Config holds the application configuration.
 type Config struct {
-	UpdateInterval      time.Duration
-	GeoIPv1URLs         []string
-	MaxMindAccountID    string
-	MaxMindLicenseKey   string
-	DatabaseDir         string
-	V1TimestampFile     string
-	V2TimestampFile     string
-	V1DBsDir            string
-	V2DBsDir            string
+	// UpdateInterval is how long the updaters wait between successful passes.
+	UpdateInterval time.Duration
+	// GeoIPv1URLs are the legacy databases to download.
+	GeoIPv1URLs []string
+	// MaxMindAccountID and MaxMindLicenseKey authenticate to MaxMind.
+	MaxMindAccountID  string
+	MaxMindLicenseKey string
+	// DatabaseDir is the root holding the v1 and v2 subdirectories.
+	DatabaseDir string
+	// V1DBsDir and V2DBsDir are where each generation's databases are written.
+	V1DBsDir string
+	V2DBsDir string
+	// V1TimestampFile and V2TimestampFile track upstream publication times.
+	V1TimestampFile string
+	V2TimestampFile string
 }
 
-// LoadConfig loads configuration from environment variables.
+// LoadConfig loads configuration from environment variables and creates the
+// database directories.
 func LoadConfig() (*Config, error) {
-	// Load UpdateInterval
-	updateIntervalSeconds := DefaultUpdateInterval
-	if envInterval := os.Getenv("UPDATE_INTERVAL"); envInterval != "" {
-		if interval, err := strconv.Atoi(envInterval); err == nil && interval > 0 {
-			updateIntervalSeconds = interval
-		} else {
-			log.Printf("Warning: Invalid UPDATE_INTERVAL '%s'. Using default %d seconds.", envInterval, DefaultUpdateInterval)
+	dbDir := DefaultDatabaseDir
+	if envDir := strings.TrimSpace(os.Getenv("DATABASE_DIR")); envDir != "" {
+		dbDir = envDir
+	}
+
+	cfg := &Config{
+		UpdateInterval:    updateInterval(),
+		GeoIPv1URLs:       geoIPv1URLs(),
+		MaxMindAccountID:  os.Getenv("MAXMIND_ACCOUNT_ID"),
+		MaxMindLicenseKey: os.Getenv("MAXMIND_LICENSE_KEY"),
+		DatabaseDir:       dbDir,
+		V1DBsDir:          filepath.Join(dbDir, "v1"),
+		V2DBsDir:          filepath.Join(dbDir, "v2"),
+		V1TimestampFile:   filepath.Join(dbDir, "v1.txt"),
+		V2TimestampFile:   filepath.Join(dbDir, "v2.txt"),
+	}
+
+	for _, dir := range []string{cfg.V1DBsDir, cfg.V2DBsDir} {
+		// security: the path derives from DATABASE_DIR, which is part of the
+		// trusted configuration surface — anyone who can set the environment
+		// already controls where this process reads and writes.
+		if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // G703: operator-supplied configuration, not request input
+			return nil, fmt.Errorf("failed to create database directory %s: %w", dir, err)
 		}
 	}
-	updateInterval := time.Duration(updateIntervalSeconds) * time.Second
-
-	// Load GeoIPv1URLs
-	geoIPv1URLs := []string{}
-	if envURLs := os.Getenv("GEOIPV1_URLS"); envURLs != "" {
-		// Split by comma and trim whitespace
-		for _, url := range splitAndTrim(envURLs, ",") {
-			if url != "" {
-				geoIPv1URLs = append(geoIPv1URLs, url)
-			}
-		}
-	}
-	if len(geoIPv1URLs) == 0 {
-		// Split by comma and trim whitespace for default URLs
-		for _, url := range splitAndTrim(DefaultGeoIPv1URLs, ",") {
-			if url != "" {
-				geoIPv1URLs = append(geoIPv1URLs, url)
-			}
-		}
-	}
-
-	// Load MaxMind credentials
-	maxMindAccountID := os.Getenv("MAXMIND_ACCOUNT_ID")
-	maxMindLicenseKey := os.Getenv("MAXMIND_LICENSE_KEY")
-
-	// Refuse to start v2 update without credentials
-	if maxMindAccountID == "" || maxMindLicenseKey == "" {
-		log.Println("Warning: MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY are required for v2 database updates. V2 updates will be skipped.")
-	}
-
-	// Define directories and timestamp files
-	dbDir := "db"
-	v1TimestampFile := "v1.txt"
-	v2TimestampFile := "v2.txt"
-	v1DBsDir := dbDir + "/v1"
-	v2DBsDir := dbDir + "/v2"
-
-	// Ensure directories exist
-	if err := os.MkdirAll(v1DBsDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create v1 database directory %s: %w", v1DBsDir, err)
-	}
-	if err := os.MkdirAll(v2DBsDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create v2 database directory %s: %w", v2DBsDir, err)
-	}
-
-	return &Config{
-		UpdateInterval:      updateInterval,
-		GeoIPv1URLs:         geoIPv1URLs,
-		MaxMindAccountID:    maxMindAccountID,
-		MaxMindLicenseKey:   maxMindLicenseKey,
-		DatabaseDir:         dbDir,
-		V1TimestampFile:     v1TimestampFile,
-		V2TimestampFile:     v2TimestampFile,
-		V1DBsDir:            v1DBsDir,
-		V2DBsDir:            v2DBsDir,
-	}, nil
+	return cfg, nil
 }
 
-// splitAndTrim splits a string by a separator and trims whitespace from each part.
+// MaxMindConfigured reports whether credentials for the v2 databases are set.
+func (c *Config) MaxMindConfigured() bool {
+	return c.MaxMindAccountID != "" && c.MaxMindLicenseKey != ""
+}
+
+// updateInterval reads UPDATE_INTERVAL, falling back to the default when it is
+// unset or unusable.
+func updateInterval() time.Duration {
+	seconds := DefaultUpdateInterval
+	if env := os.Getenv("UPDATE_INTERVAL"); env != "" {
+		parsed, err := strconv.Atoi(env)
+		if err != nil || parsed <= 0 {
+			log.Warnf("Invalid UPDATE_INTERVAL %q; using the default of %d seconds", env, DefaultUpdateInterval)
+		} else {
+			seconds = parsed
+		}
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// geoIPv1URLs reads GEOIPV1_URLS, falling back to the default list.
+func geoIPv1URLs() []string {
+	if urls := splitAndTrim(os.Getenv("GEOIPV1_URLS"), ","); len(urls) > 0 {
+		return urls
+	}
+	return splitAndTrim(DefaultGeoIPv1URLs, ",")
+}
+
+// splitAndTrim splits s on sep, trimming each part and dropping empty ones.
 func splitAndTrim(s, sep string) []string {
-	var result []string
-	for _, item := range strings.Split(s, sep) {
-		result = append(result, strings.TrimSpace(item))
+	parts := strings.Split(s, sep)
+	result := make([]string, 0, len(parts))
+	for _, item := range parts {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			result = append(result, trimmed)
+		}
 	}
 	return result
 }

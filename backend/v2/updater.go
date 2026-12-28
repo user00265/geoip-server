@@ -1,225 +1,213 @@
+// Package v2 keeps the MaxMind GeoLite2 (.mmdb) databases up to date.
 package v2
 
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
+
+	"github.com/user00265/geoip-server/backend/updater"
 )
-
-func init() {
-	log.SetFormatter(&dxStyleFormatter{})
-	log.SetOutput(os.Stdout)
-	log.AddHook(&stderrHook{})
-}
-
-type dxStyleFormatter struct{}
-
-func (f *dxStyleFormatter) Format(entry *log.Entry) ([]byte, error) {
-	ts := entry.Time.Format("Jan 02 15:04:05.000")
-	var lvl string
-	switch entry.Level {
-	case log.InfoLevel:
-		lvl = "NOT"
-	case log.WarnLevel:
-		lvl = "WRN"
-	case log.ErrorLevel:
-		lvl = "ERR"
-	case log.FatalLevel:
-		lvl = "CRT"
-	case log.PanicLevel:
-		lvl = "PAN"
-	case log.DebugLevel:
-		lvl = "DBG"
-	case log.TraceLevel:
-		lvl = "TRC"
-	default:
-		lvl = entry.Level.String()
-	}
-	line := fmt.Sprintf("%s %s %s\n", ts, lvl, entry.Message)
-	return []byte(line), nil
-}
-
-type stderrHook struct{}
-
-func (h *stderrHook) Levels() []log.Level {
-	return []log.Level{log.ErrorLevel, log.FatalLevel, log.PanicLevel}
-}
-func (h *stderrHook) Fire(entry *log.Entry) error {
-	line, err := entry.String()
-	if err == nil {
-		os.Stderr.WriteString(line)
-	}
-	return nil
-}
 
 const (
-	DbDir     = "db/v2"
-	Timestamp = "db/v2.txt"
+	// maxChecksumBytes bounds the checksum sidecar read; it holds a single line.
+	maxChecksumBytes = 4096
+
+	// authHint points the operator at the settings a rejected credential
+	// implicates.
+	authHint = "check MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY"
 )
 
-// Download and extract a v2 tar.gz file with HTTP Basic Auth and If-Modified-Since
-func downloadAndExtract(url, destDir, accountID, licenseKey string, lastUpdateTime time.Time, outFileName string) (bool, time.Time, error) {
-	client := &http.Client{Timeout: 300 * time.Second}
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return false, time.Time{}, fmt.Errorf("failed to create request for %s: %w", url, err)
-	}
-	if accountID != "" && licenseKey != "" {
-		req.SetBasicAuth(accountID, licenseKey)
-	}
-	if !lastUpdateTime.IsZero() {
-		req.Header.Set("If-Modified-Since", lastUpdateTime.UTC().Format(http.TimeFormat))
-	}
+// httpClient is shared across downloads so connections to the single upstream
+// host are reused.
+var httpClient = &http.Client{Timeout: 300 * time.Second}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, time.Time{}, fmt.Errorf("failed to download %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotModified {
-		return false, lastUpdateTime, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false, time.Time{}, fmt.Errorf("bad status downloading %s: %s", url, resp.Status)
-	}
-
-	var newModTime time.Time
-	if lm := resp.Header.Get("Last-Modified"); lm != "" {
-		t, err := time.Parse(http.TimeFormat, lm)
-		if err == nil {
-			newModTime = t
-		}
-	}
-	if newModTime.IsZero() {
-		newModTime = time.Now().UTC()
-	}
-
-	gzReader, err := gzip.NewReader(resp.Body)
-	if err != nil {
-		return false, time.Time{}, fmt.Errorf("failed to create gzip reader for %s: %w", url, err)
-	}
-	defer gzReader.Close()
-	tarReader := tar.NewReader(gzReader)
-
-	var found bool
-	for {
-		hdr, err := tarReader.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return false, time.Time{}, fmt.Errorf("failed to read tar for %s: %w", url, err)
-		}
-		if strings.HasSuffix(hdr.Name, outFileName) {
-			outPath := filepath.Join(destDir, outFileName)
-			outFile, err := os.Create(outPath)
-			if err != nil {
-				return false, time.Time{}, fmt.Errorf("failed to create file %s: %w", outPath, err)
-			}
-			defer outFile.Close()
-			if _, err := io.Copy(outFile, tarReader); err != nil {
-				return false, time.Time{}, fmt.Errorf("failed to extract %s: %w", outFileName, err)
-			}
-			found = true
-			break
-		}
-	}
-	if !found {
-		return false, time.Time{}, fmt.Errorf("file %s not found in archive", outFileName)
-	}
-
-	return true, newModTime, nil
+// Options configures the GeoLite2 updater.
+type Options struct {
+	// URLs maps each download URL to the .mmdb filename its archive yields.
+	URLs map[string]string
+	// AccountID and LicenseKey authenticate to MaxMind.
+	AccountID  string
+	LicenseKey string
+	// DBDir is where the extracted databases are written.
+	DBDir string
+	// TimestampFile records when the newest database was published upstream.
+	TimestampFile string
+	// UpdateInterval is how long to wait between successful passes.
+	UpdateInterval time.Duration
 }
 
-func updateTimestamp(ts time.Time) error {
-	unixTs := fmt.Sprintf("%d", ts.Unix())
-	return os.WriteFile(Timestamp, []byte(unixTs), 0644)
-}
-
-func parseUnixTimestamp(s string) (time.Time, error) {
-	s = strings.TrimSpace(s)
-	sec, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return time.Unix(sec, 0).UTC(), nil
-}
-
-// Main v2 update function with retry queue for failed downloads
-func UpdateDatabases(urls map[string]string, accountID, licenseKey string) {
-	if err := os.MkdirAll(DbDir, 0755); err != nil {
-		log.Errorf("Failed to create v2 db dir: %v", err)
+// UpdateDatabases keeps the GeoLite2 databases current until ctx is canceled.
+// It blocks, so run it in its own goroutine.
+func UpdateDatabases(ctx context.Context, opts Options) {
+	if err := os.MkdirAll(opts.DBDir, 0o755); err != nil {
+		log.Errorf("v2: failed to create database directory %s: %v", opts.DBDir, err)
 		return
 	}
 
-	var lastUpdateTime time.Time
-	if data, err := os.ReadFile(Timestamp); err == nil {
-		ts, err := parseUnixTimestamp(string(data))
-		if err == nil {
-			lastUpdateTime = ts
+	targets := make([]updater.Target, 0, len(opts.URLs))
+	for rawURL, name := range opts.URLs {
+		targets = append(targets, updater.Target{URL: rawURL, Name: name})
+	}
+	// Map iteration is randomized; sort so log output has a stable order.
+	slices.SortFunc(targets, func(a, b updater.Target) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	creds := &updater.BasicAuth{Username: opts.AccountID, Password: opts.LicenseKey}
+	runner := &updater.Runner{
+		Name:           "v2",
+		Targets:        targets,
+		TimestampFile:  opts.TimestampFile,
+		UpdateInterval: opts.UpdateInterval,
+		AuthHint:       authHint,
+		Download: func(ctx context.Context, t updater.Target, lastUpdate time.Time) (bool, time.Time, error) {
+			return download(ctx, t, opts.DBDir, creds, lastUpdate)
+		},
+	}
+	runner.Run(ctx)
+}
+
+// download fetches one GeoLite2 archive, checks it against the SHA-256 digest
+// MaxMind publishes beside it, and extracts the database only if the two agree.
+//
+// A mismatch is reported as an ordinary error, which the runner treats as
+// transient: the usual cause is the database rotating between the two requests,
+// and the next attempt picks up the matching pair.
+func download(ctx context.Context, t updater.Target, destDir string, creds *updater.BasicAuth, lastUpdate time.Time) (bool, time.Time, error) {
+	resp, err := updater.ConditionalGet(ctx, httpClient, t.URL, lastUpdate, creds)
+	if err != nil {
+		if errors.Is(err, updater.ErrNotModified) {
+			return false, lastUpdate, nil
 		}
+		return false, time.Time{}, err
+	}
+	defer resp.Body.Close()
+	modTime := updater.ModTime(resp)
+
+	// Buffer the archive to disk, hashing it as it arrives: nothing may be
+	// extracted before the digest has been confirmed.
+	archive, err := os.CreateTemp(destDir, ".download-*.tar.gz")
+	if err != nil {
+		return false, time.Time{}, fmt.Errorf("failed to create temporary file in %s: %w", destDir, err)
+	}
+	defer func() {
+		archive.Close()
+		os.Remove(archive.Name())
+	}()
+
+	digest := sha256.New()
+	if _, err := updater.CopyLimited(io.MultiWriter(archive, digest), resp.Body); err != nil {
+		return false, time.Time{}, fmt.Errorf("failed to download %s: %w", t.Name, err)
 	}
 
-	var newestModTime time.Time
-	anyUpdated := false
-	retryQueue := make(map[string]int)
+	want, err := fetchChecksum(ctx, t.URL, creds)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	if got := hex.EncodeToString(digest.Sum(nil)); got != want {
+		return false, time.Time{}, fmt.Errorf("checksum mismatch for %s: upstream published %s but the download hashes to %s", t.Name, want, got)
+	}
 
-	for url, outFileName := range urls {
-		updated, modTime, err := downloadAndExtract(url, DbDir, accountID, licenseKey, lastUpdateTime, outFileName)
+	if _, err := archive.Seek(0, io.SeekStart); err != nil {
+		return false, time.Time{}, fmt.Errorf("failed to rewind archive for %s: %w", t.Name, err)
+	}
+	if err := extract(archive, filepath.Join(destDir, t.Name), t.Name); err != nil {
+		return false, time.Time{}, err
+	}
+	return true, modTime, nil
+}
+
+// extract writes the archive entry called name to destPath.
+func extract(archive io.Reader, destPath, name string) error {
+	gz, err := gzip.NewReader(archive)
+	if err != nil {
+		return fmt.Errorf("failed to read gzip stream for %s: %w", name, err)
+	}
+	defer gz.Close()
+
+	tarReader := tar.NewReader(gz)
+	for {
+		hdr, err := tarReader.Next()
+		if errors.Is(err, io.EOF) {
+			return fmt.Errorf("%s not found in archive", name)
+		}
 		if err != nil {
-			log.Warnf("v2 download failed for %s: %v. Adding to retry queue.", url, err)
-			retryQueue[url] = 1
-			continue
+			return fmt.Errorf("failed to read archive for %s: %w", name, err)
 		}
-		if updated {
-			log.Infof("Updated %s", outFileName)
-			anyUpdated = true
-			if modTime.After(newestModTime) {
-				newestModTime = modTime
-			}
+		// destPath comes from the caller's configured name, never from the
+		// archive, so a crafted entry name cannot redirect the write.
+		if hdr.Typeflag == tar.TypeReg && path.Base(hdr.Name) == name {
+			return updater.WriteFileAtomic(destPath, tarReader)
 		}
+	}
+}
+
+// fetchChecksum retrieves the SHA-256 digest MaxMind publishes for an archive.
+func fetchChecksum(ctx context.Context, archiveURL string, creds *updater.BasicAuth) (string, error) {
+	sidecar, err := checksumURL(archiveURL)
+	if err != nil {
+		return "", err
 	}
 
-	if anyUpdated && !newestModTime.IsZero() {
-		if err := updateTimestamp(newestModTime); err != nil {
-			log.Errorf("Failed to update v2.txt: %v", err)
-		}
+	resp, err := updater.ConditionalGet(ctx, httpClient, sidecar, time.Time{}, creds)
+	if err != nil {
+		return "", fmt.Errorf("failed to fetch checksum for %s: %w", archiveURL, err)
 	}
+	defer resp.Body.Close()
 
-	if len(retryQueue) > 0 {
-		go func() {
-			for len(retryQueue) > 0 {
-				time.Sleep(3600 * time.Second)
-				for url, outFileName := range urls {
-					if _, queued := retryQueue[url]; !queued {
-						continue
-					}
-					log.Infof("Retrying v2 download for %s", url)
-					updated, modTime, err := downloadAndExtract(url, DbDir, accountID, licenseKey, lastUpdateTime, outFileName)
-					if err != nil {
-						retryQueue[url]++
-						log.Warnf("Retry failed for %s (attempt %d): %v", url, retryQueue[url], err)
-						continue
-					}
-					delete(retryQueue, url)
-					if updated && modTime.After(newestModTime) {
-						newestModTime = modTime
-						if err := updateTimestamp(newestModTime); err != nil {
-							log.Errorf("Failed to update v2.txt after retry: %v", err)
-						}
-					}
-				}
-			}
-		}()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumBytes))
+	if err != nil {
+		return "", fmt.Errorf("failed to read checksum for %s: %w", archiveURL, err)
 	}
+	return parseChecksum(body)
+}
+
+// checksumURL returns the address of an archive's checksum sidecar. MaxMind
+// serves it from the same endpoint with ".sha256" appended to the suffix
+// parameter.
+func checksumURL(archiveURL string) (string, error) {
+	parsed, err := url.Parse(archiveURL)
+	if err != nil {
+		return "", fmt.Errorf("unparsable URL %q: %w", archiveURL, err)
+	}
+	if query := parsed.Query(); query.Get("suffix") != "" {
+		query.Set("suffix", query.Get("suffix")+".sha256")
+		parsed.RawQuery = query.Encode()
+	} else {
+		parsed.Path += ".sha256"
+	}
+	return parsed.String(), nil
+}
+
+// parseChecksum reads the digest out of a sha256sum-style line, which pairs the
+// hex digest with the dated filename it was computed over.
+func parseChecksum(body []byte) (string, error) {
+	fields := strings.Fields(string(body))
+	if len(fields) == 0 {
+		return "", errors.New("checksum response is empty")
+	}
+	sum := strings.ToLower(fields[0])
+	if len(sum) != hex.EncodedLen(sha256.Size) {
+		return "", fmt.Errorf("checksum response is not a SHA-256 digest: %q", sum)
+	}
+	if _, err := hex.DecodeString(sum); err != nil {
+		return "", fmt.Errorf("checksum response is not hexadecimal: %q", sum)
+	}
+	return sum, nil
 }

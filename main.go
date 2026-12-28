@@ -1,116 +1,136 @@
+// Command geoip-server downloads GeoIP databases and serves them over HTTP.
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
-	"strings"
+	"os/signal"
+	"syscall"
+	"time"
 
 	log "github.com/sirupsen/logrus"
+
 	"github.com/user00265/geoip-server/backend"
 	v1 "github.com/user00265/geoip-server/backend/v1"
 	v2 "github.com/user00265/geoip-server/backend/v2"
 	"github.com/user00265/geoip-server/frontend"
+	"github.com/user00265/geoip-server/logging"
+	"github.com/user00265/geoip-server/version"
 )
 
-// DXClusterGoAPI logrus formatter and hook
-type dxStyleFormatter struct{}
+const (
+	// shutdownTimeout bounds how long in-flight downloads may finish after a
+	// termination signal.
+	shutdownTimeout = 5 * time.Second
+	// healthcheckTimeout bounds the healthcheck subcommand's probe.
+	healthcheckTimeout = 3 * time.Second
+)
 
-func (f *dxStyleFormatter) Format(entry *log.Entry) ([]byte, error) {
-	ts := entry.Time.Format("Jan 02 15:04:05.000")
-	var lvl string
-	switch entry.Level {
-	case log.InfoLevel:
-		lvl = "NOT"
-	case log.WarnLevel:
-		lvl = "WRN"
-	case log.ErrorLevel:
-		lvl = "ERR"
-	case log.FatalLevel:
-		lvl = "CRT"
-	case log.PanicLevel:
-		lvl = "PAN"
-	case log.DebugLevel:
-		lvl = "DBG"
-	case log.TraceLevel:
-		lvl = "TRC"
-	default:
-		lvl = entry.Level.String()
+// geoLite2Editions maps each MaxMind download endpoint to the database file its
+// archive contains.
+var geoLite2Editions = map[string]string{
+	"https://download.maxmind.com/geoip/databases/GeoLite2-ASN/download?suffix=tar.gz":     "GeoLite2-ASN.mmdb",
+	"https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz":    "GeoLite2-City.mmdb",
+	"https://download.maxmind.com/geoip/databases/GeoLite2-Country/download?suffix=tar.gz": "GeoLite2-Country.mmdb",
+}
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck())
 	}
-	line := fmt.Sprintf("%s %s %s\n", ts, lvl, entry.Message)
-	return []byte(line), nil
+
+	logging.Setup(os.Getenv("LOGLEVEL"))
+	log.Infof("Starting geoip-server %s (%s)", version.BuildVersion, version.GitCommit)
+
+	if err := run(); err != nil {
+		log.Fatalf("%v", err)
+	}
+	log.Info("Server stopped")
 }
 
-type stderrHook struct{}
+// run starts the updaters and serves databases until a termination signal
+// arrives. It returns once the server has shut down.
+func run() error {
+	cfg, err := backend.LoadConfig()
+	if err != nil {
+		return fmt.Errorf("failed to load configuration: %w", err)
+	}
 
-func (h *stderrHook) Levels() []log.Level {
-	return []log.Level{log.ErrorLevel, log.FatalLevel, log.PanicLevel}
-}
-func (h *stderrHook) Fire(entry *log.Entry) error {
-	line, err := entry.String()
-	if err == nil {
-		os.Stderr.WriteString(line)
+	// A single context stops the updaters and the server together, so a
+	// termination signal ends in-flight downloads instead of killing them.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go v1.UpdateDatabases(ctx, v1.Options{
+		URLs:           cfg.GeoIPv1URLs,
+		DBDir:          cfg.V1DBsDir,
+		TimestampFile:  cfg.V1TimestampFile,
+		UpdateInterval: cfg.UpdateInterval,
+	})
+
+	if cfg.MaxMindConfigured() {
+		go v2.UpdateDatabases(ctx, v2.Options{
+			URLs:           geoLite2Editions,
+			AccountID:      cfg.MaxMindAccountID,
+			LicenseKey:     cfg.MaxMindLicenseKey,
+			DBDir:          cfg.V2DBsDir,
+			TimestampFile:  cfg.V2TimestampFile,
+			UpdateInterval: cfg.UpdateInterval,
+		})
+	} else {
+		log.Warn("MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY are required for GeoLite2 (v2) databases; those updates are disabled")
+	}
+
+	server := frontend.NewServer(&frontend.ServerConfig{DatabaseDir: cfg.DatabaseDir})
+	go func() {
+		<-ctx.Done()
+		log.Info("Shutting down")
+		// Detach from ctx before adding the deadline: ctx is already canceled —
+		// that is why we are here — so inheriting it would abort every
+		// in-flight download instead of letting it finish.
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			log.Errorf("Server shutdown failed: %v", err)
+		}
+	}()
+
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("server failed to run: %w", err)
 	}
 	return nil
 }
 
-func main() {
-	log.SetFormatter(&dxStyleFormatter{})
-	log.SetOutput(os.Stdout)
-	log.AddHook(&stderrHook{})
+// healthcheck probes the running server and returns a process exit code. It
+// backs the container HEALTHCHECK, so it has to fail when the server cannot
+// answer rather than reporting success unconditionally.
+func healthcheck() int {
+	ctx, cancel := context.WithTimeout(context.Background(), healthcheckTimeout)
+	defer cancel()
 
-	// Set log level from LOGLEVEL env, default warn
-	lvl := os.Getenv("LOGLEVEL")
-	switch strings.ToLower(lvl) {
-	case "trace":
-		log.SetLevel(log.TraceLevel)
-	case "debug":
-		log.SetLevel(log.DebugLevel)
-	case "info":
-		log.SetLevel(log.InfoLevel)
-	case "warn", "warning", "":
-		log.SetLevel(log.WarnLevel)
-	case "error":
-		log.SetLevel(log.ErrorLevel)
-	case "fatal":
-		log.SetLevel(log.FatalLevel)
-	case "panic":
-		log.SetLevel(log.PanicLevel)
-	default:
-		log.SetLevel(log.WarnLevel)
-	}
-
-	// Healthcheck CLI command
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		fmt.Println("OK")
-		os.Exit(0)
-	}
-
-	cfg, err := backend.LoadConfig()
+	url := "http://127.0.0.1:" + frontend.Port() + "/health"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		log.Fatalf("Failed to load configuration: %v", err)
+		fmt.Fprintf(os.Stderr, "healthcheck: %v\n", err)
+		return 1
 	}
 
-	go v1.UpdateDatabases(cfg.GeoIPv1URLs)
-
-	if cfg.MaxMindAccountID != "" && cfg.MaxMindLicenseKey != "" {
-		v2Urls := map[string]string{
-			"https://download.maxmind.com/geoip/databases/GeoLite2-ASN/download?suffix=tar.gz":     "GeoLite2-ASN.mmdb",
-			"https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz":    "GeoLite2-City.mmdb",
-			"https://download.maxmind.com/geoip/databases/GeoLite2-Country/download?suffix=tar.gz": "GeoLite2-Country.mmdb",
-		}
-		go v2.UpdateDatabases(v2Urls, cfg.MaxMindAccountID, cfg.MaxMindLicenseKey)
-	} else {
-		log.Warn("MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY are required for v2 database updates. V2 updates will be skipped.")
-		log.Warn("Skipping v2 database updates due to missing credentials.")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck: %v\n", err)
+		return 1
 	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
 
-	serverCfg := &frontend.ServerConfig{
-		DatabaseDir: cfg.DatabaseDir,
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "healthcheck: server reported %s\n", resp.Status)
+		return 1
 	}
-	server := frontend.NewServer(serverCfg)
-
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("Server failed to run: %v", err)
-	}
+	fmt.Fprintln(os.Stdout, "OK")
+	return 0
 }

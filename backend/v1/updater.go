@@ -1,233 +1,114 @@
+// Package v1 keeps the legacy GeoIP (.dat) databases up to date.
 package v1
 
 import (
 	"compress/gzip"
+	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
+
+	"github.com/user00265/geoip-server/backend/updater"
 )
 
-func init() {
-	log.SetFormatter(&dxStyleFormatter{})
-	log.SetOutput(os.Stdout)
-	log.AddHook(&stderrHook{})
+// httpClient is shared across downloads so connections to the single upstream
+// host are reused.
+var httpClient = &http.Client{Timeout: 300 * time.Second}
+
+// Options configures the legacy database updater.
+type Options struct {
+	// URLs are the gzipped .dat databases to download.
+	URLs []string
+	// DBDir is where the decompressed databases are written.
+	DBDir string
+	// TimestampFile records when the newest database was published upstream.
+	TimestampFile string
+	// UpdateInterval is how long to wait between successful passes.
+	UpdateInterval time.Duration
 }
 
-type dxStyleFormatter struct{}
-
-func (f *dxStyleFormatter) Format(entry *log.Entry) ([]byte, error) {
-	// Timestamp: Oct 20 19:46:52.713
-	ts := entry.Time.Format("Jan 02 15:04:05.000")
-	// Level: 3-letter uppercase
-	var lvl string
-	switch entry.Level {
-	case log.InfoLevel:
-		lvl = "NOT"
-	case log.WarnLevel:
-		lvl = "WRN"
-	case log.ErrorLevel:
-		lvl = "ERR"
-	case log.FatalLevel:
-		lvl = "CRT"
-	case log.PanicLevel:
-		lvl = "PAN"
-	case log.DebugLevel:
-		lvl = "DBG"
-	case log.TraceLevel:
-		lvl = "TRC"
-	default:
-		lvl = strings.ToUpper(entry.Level.String())
-	}
-	// Message
-	line := fmt.Sprintf("%s %s %s\n", ts, lvl, entry.Message)
-	return []byte(line), nil
-}
-
-type stderrHook struct{}
-
-func (h *stderrHook) Levels() []log.Level {
-	return []log.Level{log.ErrorLevel, log.FatalLevel, log.PanicLevel}
-}
-
-func (h *stderrHook) Fire(entry *log.Entry) error {
-	// Write error/crit/panic logs to STDERR
-	line, err := entry.String()
-	if err == nil {
-		os.Stderr.WriteString(line)
-	}
-	return nil
-}
-
-const (
-	DbDir     = "db/v1"
-	Timestamp = "db/v1.txt"
-)
-
-// Download and decompress a single v1 file, using If-Modified-Since and Last-Modified
-func downloadAndDecompress(url string, destDir string, lastUpdateTime time.Time) (bool, time.Time, error) {
-	client := &http.Client{Timeout: 300 * time.Second}
-	progressParts := strings.Split(url, "/")
-	progressGzName := progressParts[len(progressParts)-1]
-	progressOutName := strings.TrimSuffix(progressGzName, ".gz")
-	log.Debugf("Preparing request for %s", progressOutName)
-
-	// User agent variables (to be set by CI/build)
-	var version = "dev"     // set via -ldflags in CI
-	var commit = "a1a1a1a1" // set via -ldflags in CI
-	userAgent := fmt.Sprintf("geoip-server/%s-%s (+https://github.com/user00265/geoip-server)", version, commit)
-
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		log.Errorf("Request creation failed for %s: %v", progressOutName, err)
-		return false, time.Time{}, fmt.Errorf("failed to create request for %s: %w", url, err)
-	}
-	req.Header.Set("User-Agent", userAgent)
-	if !lastUpdateTime.IsZero() {
-		req.Header.Set("If-Modified-Since", lastUpdateTime.UTC().Format(http.TimeFormat))
-		log.Debugf("Set If-Modified-Since for %s: %s", progressOutName, lastUpdateTime.UTC().Format(http.TimeFormat))
-	}
-
-	log.Infof("Downloading %s...", progressOutName)
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Errorf("Download failed for %s: %v", progressOutName, err)
-		return false, time.Time{}, fmt.Errorf("failed to download %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-	log.Debugf("Response received for %s: status %d", progressOutName, resp.StatusCode)
-
-	if resp.StatusCode == http.StatusNotModified {
-		return false, lastUpdateTime, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false, time.Time{}, fmt.Errorf("bad status downloading %s: %s", url, resp.Status)
-	}
-
-	var newModTime time.Time
-	if lm := resp.Header.Get("Last-Modified"); lm != "" {
-		t, err := time.Parse(http.TimeFormat, lm)
-		if err == nil {
-			newModTime = t
-		}
-	}
-	if newModTime.IsZero() {
-		newModTime = time.Now().UTC()
-	}
-
-	parts := strings.Split(url, "/")
-	gzName := parts[len(parts)-1]
-	outName := strings.TrimSuffix(gzName, ".gz")
-	outPath := filepath.Join(destDir, outName)
-
-	gzReader, err := gzip.NewReader(resp.Body)
-	if err != nil {
-		return false, time.Time{}, fmt.Errorf("failed to create gzip reader for %s: %w", url, err)
-	}
-	defer gzReader.Close()
-
-	outFile, err := os.Create(outPath)
-	if err != nil {
-		return false, time.Time{}, fmt.Errorf("failed to create file %s: %w", outPath, err)
-	}
-	defer outFile.Close()
-
-	_, err = io.Copy(outFile, gzReader)
-	if err != nil {
-		return false, time.Time{}, fmt.Errorf("failed to decompress %s: %w", url, err)
-	}
-
-	return true, newModTime, nil
-}
-
-func updateTimestamp(ts time.Time) error {
-	unixTs := fmt.Sprintf("%d", ts.Unix())
-	return os.WriteFile(Timestamp, []byte(unixTs), 0644)
-}
-
-func parseUnixTimestamp(s string) (time.Time, error) {
-	s = strings.TrimSpace(s)
-	sec, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return time.Unix(sec, 0).UTC(), nil
-}
-
-// Main v1 update function with retry queue for failed downloads
-func UpdateDatabases(urls []string) {
-	if err := os.MkdirAll(DbDir, 0755); err != nil {
-		log.Errorf("Failed to create v1 db dir: %v", err)
+// UpdateDatabases keeps the legacy databases current until ctx is canceled.
+// It blocks, so run it in its own goroutine.
+func UpdateDatabases(ctx context.Context, opts Options) {
+	if err := os.MkdirAll(opts.DBDir, 0o755); err != nil {
+		log.Errorf("v1: failed to create database directory %s: %v", opts.DBDir, err)
 		return
 	}
 
-	var lastUpdateTime time.Time
-	if data, err := os.ReadFile(Timestamp); err == nil {
-		ts, err := parseUnixTimestamp(string(data))
-		if err == nil {
-			lastUpdateTime = ts
-		}
-	}
-
-	var newestModTime time.Time
-	anyUpdated := false
-	retryQueue := make(map[string]int)
-
-	for _, url := range urls {
-		parts := strings.Split(url, "/")
-		gzName := parts[len(parts)-1]
-		outName := strings.TrimSuffix(gzName, ".gz")
-		log.Infof("Checking update for %s", outName)
-		updated, modTime, err := downloadAndDecompress(url, DbDir, lastUpdateTime)
+	targets := make([]updater.Target, 0, len(opts.URLs))
+	for _, rawURL := range opts.URLs {
+		name, err := outputName(rawURL)
 		if err != nil {
-			log.Warnf("Download failed for %s: %v. Adding to retry queue.", outName, err)
-			retryQueue[url] = 1
+			log.Warnf("v1: skipping %q: %v", rawURL, err)
 			continue
 		}
-		if updated {
-			log.Infof("Updated %s", outName)
-			anyUpdated = true
-			if modTime.After(newestModTime) {
-				newestModTime = modTime
-			}
-		} else {
-			log.Debugf("No update needed for %s", outName)
-		}
+		targets = append(targets, updater.Target{URL: rawURL, Name: name})
+	}
+	if len(targets) == 0 {
+		log.Warn("v1: no usable database URLs are configured; updates are disabled")
+		return
 	}
 
-	if anyUpdated && !newestModTime.IsZero() {
-		if err := updateTimestamp(newestModTime); err != nil {
-			log.Errorf("Failed to update v1.txt: %v", err)
-		}
+	runner := &updater.Runner{
+		Name:           "v1",
+		Targets:        targets,
+		TimestampFile:  opts.TimestampFile,
+		UpdateInterval: opts.UpdateInterval,
+		Download: func(ctx context.Context, t updater.Target, lastUpdate time.Time) (bool, time.Time, error) {
+			return download(ctx, t, opts.DBDir, lastUpdate)
+		},
 	}
+	runner.Run(ctx)
+}
 
-	if len(retryQueue) > 0 {
-		go func() {
-			for len(retryQueue) > 0 {
-				time.Sleep(3600 * time.Second)
-				for url := range retryQueue {
-					log.Infof("Retrying v1 download for %s", url)
-					updated, modTime, err := downloadAndDecompress(url, DbDir, lastUpdateTime)
-					if err != nil {
-						retryQueue[url]++
-						log.Warnf("Retry failed for %s (attempt %d): %v", url, retryQueue[url], err)
-						continue
-					}
-					delete(retryQueue, url)
-					if updated && modTime.After(newestModTime) {
-						newestModTime = modTime
-						if err := updateTimestamp(newestModTime); err != nil {
-							log.Errorf("Failed to update v1.txt after retry: %v", err)
-						}
-					}
-				}
-			}
-		}()
+// download fetches one legacy database and decompresses it into destDir.
+//
+// mailfud.org publishes no checksums for these files — none on the index and
+// none in its own update script — so the CRC that gzip verifies while
+// decompressing is the only integrity check available here.
+func download(ctx context.Context, t updater.Target, destDir string, lastUpdate time.Time) (bool, time.Time, error) {
+	resp, err := updater.ConditionalGet(ctx, httpClient, t.URL, lastUpdate, nil)
+	if err != nil {
+		if errors.Is(err, updater.ErrNotModified) {
+			return false, lastUpdate, nil
+		}
+		return false, time.Time{}, err
 	}
+	defer resp.Body.Close()
+	modTime := updater.ModTime(resp)
+
+	gz, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		return false, time.Time{}, fmt.Errorf("failed to read gzip stream from %s: %w", t.URL, err)
+	}
+	defer gz.Close()
+
+	if err := updater.WriteFileAtomic(filepath.Join(destDir, t.Name), gz); err != nil {
+		return false, time.Time{}, err
+	}
+	return true, modTime, nil
+}
+
+// outputName derives the on-disk filename for a database URL, rejecting URLs
+// whose last path segment is not a plain filename. The URLs are
+// operator-supplied through GEOIPV1_URLS, so the result is never trusted as a
+// path fragment without this check.
+func outputName(rawURL string) (string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("unparsable URL: %w", err)
+	}
+	name := strings.TrimSuffix(path.Base(parsed.Path), ".gz")
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("cannot derive a filename from path %q", parsed.Path)
+	}
+	return name, nil
 }
