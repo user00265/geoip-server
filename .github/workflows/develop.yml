@@ -37,6 +37,9 @@ jobs:
               with:
                   context: .
                   push: true
+                  build-args: |
+                      BUILD_VERSION=develop
+                      GIT_COMMIT=${{ github.sha }}
                   tags: ghcr.io/${{ github.repository }}:develop
                   labels: |
                       org.opencontainers.image.source=${{ github.repositoryUrl }}

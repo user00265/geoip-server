@@ -1,0 +1,144 @@
+# golangci-lint configuration.
+#
+# Adapted from getarcaneapp/arcane's .github/.golangci.yml, by way of feedbuzz.
+#
+# Deltas from upstream, all deliberate:
+#   - `shimbad` removed (enable list + settings.custom). It is a third-party
+#     module plugin requiring a `custom-gcl` build; we run stock golangci-lint.
+#   - `importas` (errors -> stderrors) removed. Arcane aliases stdlib errors
+#     because emperror.dev/errors is their primary; this project uses stdlib
+#     errors directly.
+#   - `forbidigo.forbid` (errors.Wrap/Wrapf/WithStack) removed -- those come
+#     from emperror, which this project does not use. The linter stays on with
+#     its default fmt.Print* patterns.
+#   - `gomoddirectives.replace-allow-list` (docker/buildx) removed; that pins an
+#     arcane-specific dependency workaround.
+#   - Arcane's path-scoped exclusions (cli/, internal/types/endpoints.go)
+#     removed -- those paths do not exist here.
+#
+# Everything else, including the full 81-linter enable list, is upstream verbatim.
+version: '2'
+
+run:
+  tests: false
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - arangolint
+    - asasalint
+    - asciicheck
+    - bidichk
+    - bodyclose
+    - clickhouselint
+    - contextcheck
+    - copyloopvar
+    - decorder
+    - dupl
+    - dupword
+    - durationcheck
+    - embeddedstructfieldcheck
+    - errcheck
+    - errchkjson
+    - errname
+    - errorlint
+    - exhaustive
+    - exptostd
+    - fatcontext
+    - forbidigo
+    - forcetypeassert
+    - ginkgolinter
+    - gocheckcompilerdirectives
+    - gochecksumtype
+    - gocognit
+    - gocritic
+    - gocyclo
+    - godoclint
+    - goheader
+    - gomoddirectives
+    - gomodguard_v2
+    - goprintffuncname
+    - gosec
+    - gosmopolitan
+    - govet
+    - grouper
+    - iface
+    - inamedparam
+    - ineffassign
+    - interfacebloat
+    - intrange
+    - iotamixing
+    - loggercheck
+    - maintidx
+    - makezero
+    - mirror
+    - misspell
+    - modernize
+    - musttag
+    - nakedret
+    - nilerr
+    - nilnesserr
+    - noctx
+    - nolintlint
+    - nosprintfhostport
+    - perfsprint
+    - prealloc
+    - predeclared
+    - promlinter
+    - protogetter
+    - reassign
+    - recvcheck
+    - revive
+    - rowserrcheck
+    - sloglint
+    - spancheck
+    - sqlclosecheck
+    - staticcheck
+    - testableexamples
+    - testifylint
+    - unconvert
+    - unparam
+    - unqueryvet
+    - unused
+    - usestdlibvars
+    - usetesting
+    - wastedassign
+    - whitespace
+    - zerologlint
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters:
+          - revive
+        text: 'var-naming:'
+      - linters:
+          - revive
+        text: 'unused-parameter:'
+      - linters:
+          - revive
+        text: 'exported:'
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$

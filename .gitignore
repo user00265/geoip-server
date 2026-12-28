@@ -1,6 +1,5 @@
 ### Project Specific ###
 /db/
-/.github/
 
 ### Git ###
 *.orig
