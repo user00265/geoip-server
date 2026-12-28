@@ -3,21 +3,53 @@
 GeoIP Server is a local distribution point for MaxMind GeoIP databases, designed to avoid external service dependencies and authentication headaches. It downloads, updates, and serves both legacy (v1) and modern (v2) GeoIP databases over HTTP.
 
 ## Features
-- Downloads and updates MaxMind v1 and v2 databases on a schedule
-- Serves GeoIP files via HTTP (using Gin)
-- Conditional HTTP fetching (If-Modified-Since, Last-Modified)
-- Structured logging with log levels and color
-- Docker and distroless support
-- Healthcheck CLI for container monitoring
-- GitHub Actions for CI/CD, CodeQL, and Dependabot
+- Downloads and refreshes the v1 and v2 databases on a schedule
+- Serves the databases over HTTP from the Go standard library (`net/http`)
+- Conditional HTTP fetching and serving (If-Modified-Since, Last-Modified)
+- Verifies the SHA-256 checksum MaxMind publishes for every v2 archive
+- Publishes downloads atomically, so clients never receive a half-written database
+- Exponential backoff with jitter on failure, and stops retrying rejected credentials
+- Structured logging with log levels, colorized when attached to a terminal
+- Graceful shutdown on SIGINT/SIGTERM
+- Docker image built on a hardened, non-root base
+- Healthcheck CLI and `/health` endpoint for container monitoring
+- GitHub Actions for CI, CodeQL, and Dependabot
 
 ## Environment Variables
 - `PORT`: HTTP server port (default: 7502)
-- `LOGLEVEL`: Logging level (default: warn)
-- `UPDATE_INTERVAL`: Update interval in seconds (default: 86400)
+- `LOGLEVEL`: Logging level — trace, debug, info, warn, error, fatal, panic (default: warn)
+- `UPDATE_INTERVAL`: Seconds between refreshes (default: 86400)
+- `DATABASE_DIR`: Directory holding the `v1/` and `v2/` database subdirectories (default: `db`)
 - `GEOIPV1_URLS`: Comma-separated v1 database URLs
 - `MAXMIND_ACCOUNT_ID`: MaxMind account ID (required for v2)
 - `MAXMIND_LICENSE_KEY`: MaxMind license key (required for v2)
+
+## Update behavior
+
+Each database generation is updated by its own goroutine, which owns its entire
+schedule. After a fully successful pass it sleeps for `UPDATE_INTERVAL`; a
+conditional request makes an unchanged database cost a single 304 response.
+
+When a download fails, only the failed databases are retried, on an exponential
+backoff with jitter — 30s, 1m, 2m, and so on up to an hour between attempts.
+Both providers serve every database from one host, so a tighter retry loop
+would read as abuse.
+
+Rejected credentials (HTTP 401 or 403) are treated differently from transient
+failures. They back off much harder — starting at an hour — and after five
+consecutive credential failures the v2 updater stops entirely and says so in the
+log. Retrying is pointless: credentials come from the environment, so a
+corrected license key only takes effect when the process restarts.
+
+### Integrity
+
+MaxMind publishes a SHA-256 digest alongside each v2 archive. Every download is
+buffered and hashed before anything is extracted, and a mismatch is discarded
+and retried rather than published.
+
+The legacy v1 mirror (mailfud.org) publishes no checksums in any form — not on
+its index and not in its own update script — so the CRC that gzip verifies while
+decompressing is the only integrity check available for those files.
 
 ## Usage
 
@@ -25,7 +57,7 @@ GeoIP Server is a local distribution point for MaxMind GeoIP databases, designed
 ```sh
 git clone https://github.com/user00265/geoip-server.git
 cd geoip-server
-go build -o geoip-server main.go
+go build -o geoip-server .
 ./geoip-server
 ```
 
@@ -37,12 +69,21 @@ docker run -e PORT=7502 -p 7502:7502 geoip-server
 
 ### Docker Compose
 ```sh
-docker-compose up --build
+docker compose up --build
 ```
 
 ### Healthcheck
 ```sh
 ./geoip-server healthcheck
+```
+
+Probes `/health` on the configured port and exits non-zero when the server does
+not answer.
+
+### Development
+```sh
+go test ./...
+golangci-lint run ./...
 ```
 
 ## HTTP Endpoints
@@ -67,6 +108,9 @@ by this daemon.
  - `/GeoLite2-City.mmdb`
  - `/GeoLite2-Country.mmdb`
 
+### Operations
+ - `/health`
+
 ## MIT License
 
 Copyright (c) 2025 Elisamuel Resto Donate
@@ -87,4 +131,4 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.MIT
+SOFTWARE.
